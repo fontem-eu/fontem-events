@@ -20,7 +20,7 @@ dependencies = [
 fontem-reap-runs = "fontem_events.reaper:main"
 
 [project.optional-dependencies]
-test = ["pytest>=9.1.1", "psycopg-pool"]
+test = ["pytest>=9.2.0", "psycopg-pool"]
 
 [tool.setuptools.packages.find]
 include = ["fontem_events*"]
