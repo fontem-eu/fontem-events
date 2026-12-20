@@ -26,6 +26,8 @@ class _Sink(EventConsumer):
             batch_size=50, metrics_port=None,
             gap_min_wait_seconds=gap_waits.get("min_wait", 0.0),
             gap_max_wait_seconds=gap_waits.get("max_wait", 1800.0),
+            late_commit_replay_seconds=gap_waits.get("replay", None),
+            gap_retention_seconds=gap_waits.get("retention", 86400.0),
         ))
         self.received: list[EventEnvelope] = []
 
@@ -146,3 +148,63 @@ def test_the_offset_never_passes_an_open_seq(postgres_dsn, conns) -> None:
                         "WHERE consumer_name = 'gap_sink'").fetchone()
     assert row is None or row[0] < held
     slow.commit()
+
+
+def _gap_rows(dsn: str) -> list[tuple]:
+    with psycopg.connect(dsn) as c:
+        return c.execute("SELECT seq, error FROM events.dead_letter "
+                         "WHERE consumer = 'gap_sink' ORDER BY seq").fetchall()
+
+
+@pytest.fixture(name="clean_gap_rows")
+def _clean_gap_rows(postgres_dsn):
+    with psycopg.connect(postgres_dsn, autocommit=True) as c:
+        c.execute("DELETE FROM events.dead_letter WHERE consumer = 'gap_sink'")
+        c.execute("DELETE FROM events.consumer_offsets WHERE consumer_name = 'gap_sink'")
+    yield
+
+
+def test_a_passed_seq_that_commits_later_is_replayed(
+        postgres_dsn, conns, clean_gap_rows) -> None:  # pylint: disable=unused-argument
+    """Prod, 2026-12-20: GLEIF held its transaction past the maximum wait,
+    every consumer passed its seqs, and the updates were never read."""
+    slow, fast = conns
+    late = _insert(slow, 1)
+    kept = _insert(fast, 2)
+    sink = _Sink(postgres_dsn, max_wait=0.0, replay=0.0)
+    assert sink.run_once() == 1 and sink.seqs == [kept]
+    rows = _gap_rows(postgres_dsn)
+    assert [r[0] for r in rows] == [late] and rows[0][1].startswith("gap: ")
+    sink.run_once()                      # still open: nothing to replay yet
+    assert late not in sink.seqs and len(_gap_rows(postgres_dsn)) == 1
+    slow.commit()
+    sink.run_once()
+    assert sink.seqs == [kept, late]
+    assert not _gap_rows(postgres_dsn)
+
+
+def test_a_passed_seq_that_never_commits_is_purged_after_the_retention(
+        postgres_dsn, conns, clean_gap_rows) -> None:  # pylint: disable=unused-argument
+    slow, fast = conns
+    _insert(slow, 1)
+    _insert(fast, 2)
+    sink = _Sink(postgres_dsn, max_wait=0.0, replay=None, retention=3600.0)
+    sink.run_once()
+    slow.rollback()
+    assert sink.replay_late_commits()["purged"] == 0     # too young to judge
+    sink.config.gap_retention_seconds = 0.0
+    assert sink.replay_late_commits()["purged"] == 1
+    assert not _gap_rows(postgres_dsn)
+
+
+def test_without_the_replay_a_late_commit_stays_a_dead_letter(
+        postgres_dsn, conns, clean_gap_rows) -> None:  # pylint: disable=unused-argument
+    slow, fast = conns
+    late = _insert(slow, 1)
+    _insert(fast, 2)
+    sink = _Sink(postgres_dsn, max_wait=0.0, replay=None)
+    sink.run_once()
+    slow.commit()
+    sink.run_once()
+    assert late not in sink.seqs
+    assert [r[0] for r in _gap_rows(postgres_dsn)] == [late]

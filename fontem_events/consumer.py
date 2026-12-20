@@ -23,6 +23,18 @@ transaction that was running when the gap was first seen has ended:
 from then on the row is visible if it was committed, and it was
 rolled back if it is still missing (see ``_contiguous``).
 
+A seq still missing after ``gap_max_wait_seconds`` is passed anyway, so
+one session left open cannot stall every consumer, and each passed seq
+is written to ``events.dead_letter`` with an error starting
+``GAP_ERROR_PREFIX``. If it commits later, ``replay_late_commits``
+(every ``late_commit_replay_seconds``) hands it to ``handle()`` through
+redrive and deletes the row; if it never commits the row is purged
+after ``gap_retention_seconds``. On 2026-12-20 the weekly GLEIF load
+held one transaction for 106 minutes and every consumer passed three
+gaps: 11,424 company updates committed afterwards and were never read.
+A late replay applies the event after later ones, which is the order
+readers saw them committed in.
+
 Failures retry with backoff, and fall into two kinds.
 
 A *poison* failure is deterministic and belongs to the event
@@ -69,8 +81,14 @@ from fontem_event_schemas import EventEnvelope
 from prometheus_client import Counter, Gauge, Histogram, start_http_server
 
 from .errors import EventLogError, OffsetError
+from .redrive import redrive_dead_letters
 
 logger = logging.getLogger(__name__)
+
+#: How a dead_letter row for a passed seq begins: what the late-commit
+#: replay selects, and what the data-quality checks tell apart from
+#: events that failed in handle().
+GAP_ERROR_PREFIX = "gap: "
 
 # Module-level Prometheus collectors so multiple EventConsumer
 # instances (different consumer_names) coexist in the same
@@ -118,6 +136,12 @@ class ConsumerConfig:
     #: transaction cannot stall the consumer forever. Passing it then is
     #: logged as an error: if the seq was only slow, it is lost.
     gap_max_wait_seconds: float = 1800.0
+    #: How often passed seqs that have committed since are replayed
+    #: (replay_late_commits). None turns the replay off.
+    late_commit_replay_seconds: float | None = 300.0
+    #: A passed seq still absent after this was rolled back: its row
+    #: goes. No producer holds a transaction this long.
+    gap_retention_seconds: float = 86400.0
 
 
 @dataclass
@@ -152,6 +176,7 @@ class EventConsumer(abc.ABC):
         # Missing seqs being waited on, by seq. In memory on purpose: a
         # restart only means seeing a gap afresh and waiting once more.
         self._gaps: dict[int, _Gap] = {}
+        self._last_replay: float | None = None
 
     # ── public API ────────────────────────────────────────
 
@@ -168,6 +193,9 @@ class EventConsumer(abc.ABC):
             upstream_consumer=os.environ.get("EVENT_UPSTREAM_CONSUMER"),
             metrics_port=int(os.environ.get("METRICS_PORT", "9100")),
             kuma_push_url=os.environ.get("KUMA_PUSH_URL"),
+            late_commit_replay_seconds=float(
+                os.environ.get("EVENT_LATE_COMMIT_REPLAY_SECONDS", "300")
+            ),
         )
         return cls(cfg, **kwargs)
 
@@ -196,9 +224,53 @@ class EventConsumer(abc.ABC):
         """
         return False
 
+    def replay_late_commits(self) -> dict:
+        """Hand the passed seqs that have committed since to handle(),
+        and drop the rows of those that never will (rolled back, older
+        than gap_retention_seconds). A replay that fails leaves its rows
+        relabelled by redrive, as ordinary dead letters for triage."""
+        result = redrive_dead_letters(
+            self, error_like=GAP_ERROR_PREFIX + "%",
+            limit=max(self.config.batch_size, 1000),
+            batch_size=self.config.batch_size)
+        with self._connect().transaction():
+            purged = self._connect().execute(
+                """
+                DELETE FROM events.dead_letter d
+                 WHERE d.consumer = %s AND d.error LIKE %s
+                   AND d.first_failed_at < now() - make_interval(secs => %s)
+                   AND NOT EXISTS (SELECT 1 FROM events.entity_events e
+                                    WHERE e.seq = d.seq)
+                """,
+                (self.config.name, GAP_ERROR_PREFIX + "%",
+                 self.config.gap_retention_seconds),
+            ).rowcount
+        result["purged"] = purged
+        if result["replayed"] or result["still_failing"]:
+            logger.warning(
+                "%s: replayed %d event(s) committed after their seqs were "
+                "passed; %d still failing", self.config.name,
+                result["replayed"], result["still_failing"])
+        return result
+
+    def _maybe_replay_late_commits(self) -> None:
+        every = self.config.late_commit_replay_seconds
+        now = time.monotonic()
+        if every is None or (self._last_replay is not None
+                             and now - self._last_replay < every):
+            return
+        self._last_replay = now
+        try:
+            self.replay_late_commits()
+        # The replay is a repair beside the main loop; it must not stop it.
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.exception("%s: late-commit replay failed; next try in %ss",
+                             self.config.name, every)
+
     def run_once(self) -> int:
         """Process one batch. Returns rows processed (0 = caught up,
         1 when we skipped a poison event)."""
+        self._maybe_replay_late_commits()
         events = self._fetch()
         if not events:
             return 0
@@ -389,8 +461,9 @@ class EventConsumer(abc.ABC):
             logger.error(
                 "%s: seqs %d..%d still missing after %.0fs while older "
                 "transactions run; passing them. If one commits later it "
-                "will not be read.",
+                "is replayed from events.dead_letter.",
                 self.config.name, first_missing, next_seen - 1, waited)
+            self._record_passed(first_missing, next_seen - 1, waited)
             return True
         if gap.horizon is None:
             if waited >= self.config.gap_min_wait_seconds:
@@ -401,6 +474,20 @@ class EventConsumer(abc.ABC):
                         self.config.name, first_missing, next_seen - 1)
             return True
         return False
+
+    def _record_passed(self, first: int, last: int, waited: float) -> None:
+        """One dead_letter row per passed seq, for replay_late_commits."""
+        error = (f"{GAP_ERROR_PREFIX}not committed within {waited:.0f}s while "
+                 "older transactions ran; replayed if it commits later")
+        with self._connect().transaction():
+            self._connect().execute(
+                """
+                INSERT INTO events.dead_letter (seq, consumer, error, attempts)
+                SELECT s, %s, %s, 0 FROM generate_series(%s::bigint, %s::bigint) s
+                ON CONFLICT (seq, consumer) DO NOTHING
+                """,
+                (self.config.name, error, first, last),
+            )
 
     def _record_batch_failure(
         self, events: Iterable[EventEnvelope], exc: Exception,
