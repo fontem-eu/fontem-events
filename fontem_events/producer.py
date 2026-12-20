@@ -73,12 +73,24 @@ class EventLog:
         producer: str,
         *,
         chunk: int = 1,
+        commit_every: int | None = None,
     ) -> Iterator["EventBatch"]:
         """Open a per-batch emit context.
 
         All events emitted in the block are inserted in a single
         transaction. If the block raises, nothing lands. On
         clean exit the transaction commits.
+
+        ``commit_every`` gives that up for a bulk load that is an
+        upsert of every record, where half a run is as good as no run
+        and the next run completes it: the batch commits after every
+        ``commit_every`` events (rounded up to a whole chunk), and a
+        block that raises keeps what was committed before. Consumers
+        read events in seq order and wait for a seq still in flight, for
+        at most 30 minutes; one transaction held for a whole load holds
+        every consumer that long, and past it they pass its seqs. The
+        weekly GLEIF load, 3.5 M events in one 106-minute transaction,
+        did both on 2026-12-20.
 
         ``chunk`` is how many events travel to Postgres per round trip.
         The default, 1, is one INSERT … RETURNING per event and gives
@@ -118,6 +130,12 @@ class EventLog:
         """
         if chunk < 1:
             raise ValueError("chunk must be >= 1")
+        if commit_every is not None:
+            if commit_every < 1:
+                raise ValueError("commit_every must be >= 1")
+            with self._batch_lock:
+                yield from self._committing_batch(batch_id, producer, chunk, commit_every)
+            return
         with self._batch_lock:
             conn = self.connect()
             with conn.transaction():
@@ -140,6 +158,28 @@ class EventLog:
                     batch._close()  # pylint: disable=protected-access
 
 
+    def _committing_batch(
+        self, batch_id: uuid.UUID, producer: str, chunk: int, commit_every: int,
+    ) -> Iterator["EventBatch"]:
+        """batch(commit_every=N): plain commits on the connection, since
+        psycopg forbids commit() inside transaction(). On error only the
+        uncommitted tail is rolled back."""
+        conn = self.connect()
+        if conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
+            conn.commit()     # nothing of ours: a read left open by the caller
+        batch = EventBatch(conn=conn, batch_id=batch_id, producer=producer,
+                           chunk=chunk, commit_every=commit_every)
+        try:
+            yield batch
+            batch.flush()
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            batch._close()  # pylint: disable=protected-access
+
+
 class EventBatch:
     """Per-batch emit helper. Use via ``EventLog.batch(...)``."""
 
@@ -150,11 +190,14 @@ class EventBatch:
         batch_id: uuid.UUID,
         producer: str,
         chunk: int = 1,
+        commit_every: int | None = None,
     ) -> None:
         self._conn = conn
         self._batch_id = batch_id
         self._producer = producer
         self._chunk = chunk
+        self._commit_every = commit_every
+        self._uncommitted = 0
         self._count = 0
         self._pending: list[tuple] = []
         self._closed = False
@@ -276,12 +319,24 @@ class EventBatch:
             cur = self._conn.execute(_INSERT + " RETURNING seq", row)
             seq = cur.fetchone()[0]
             self._count += 1
+            self._committed_so_far(1)
             return seq
         self._pending.append(row)
         self._count += 1
         if len(self._pending) >= self._chunk:
+            sent = len(self._pending)
             self.flush()
+            self._committed_so_far(sent)
         return None
+
+    def _committed_so_far(self, sent: int) -> None:
+        """batch(commit_every=N): commit once N events are in."""
+        if self._commit_every is None:
+            return
+        self._uncommitted += sent
+        if self._uncommitted >= self._commit_every:
+            self._conn.commit()
+            self._uncommitted = 0
 
     def envelope_for(
         self, *, seq: int, event_type: str, iri: str, domain: str,

@@ -269,3 +269,45 @@ def test_chunk_must_be_positive(postgres_dsn) -> None:
     with pytest.raises(ValueError):
         with log.batch(uuid.uuid4(), producer="t", chunk=0):
             pass
+
+
+# ── commit_every: a bulk upsert that commits as it goes ───────────
+
+def test_commit_every_makes_rows_visible_while_the_batch_runs(postgres_dsn) -> None:
+    """GLEIF's 3.5 M events in one transaction held every consumer for
+    106 minutes on 2026-12-20; committed as it goes, each wait is short."""
+    log = EventLog(postgres_dsn)
+    bid = uuid.uuid4()
+    seen = []
+    with log.batch(bid, producer="t", chunk=5, commit_every=10) as emit:
+        for i in range(25):
+            emit.upsert("UpsertSanctionedEntity", iri=f"http://x/{i}", domain="sanctions",
+                        payload=_payload(i))
+            if i in (9, 19):
+                seen.append(len(_rows(postgres_dsn, bid)))
+    assert seen == [10, 20]
+    assert len(_rows(postgres_dsn, bid)) == 25
+
+
+def test_commit_every_keeps_what_was_committed_when_the_block_raises(postgres_dsn) -> None:
+    log = EventLog(postgres_dsn)
+    bid = uuid.uuid4()
+    with pytest.raises(RuntimeError):
+        with log.batch(bid, producer="t", chunk=5, commit_every=10) as emit:
+            for i in range(17):
+                emit.upsert("UpsertSanctionedEntity", iri=f"http://y/{i}", domain="sanctions",
+                            payload=_payload(i))
+            raise RuntimeError("the source went away")
+    assert len(_rows(postgres_dsn, bid)) == 10
+    # The connection is usable afterwards, and an ordinary batch is still
+    # all-or-nothing on it.
+    with log.batch(uuid.uuid4(), producer="t") as emit:
+        emit.upsert("UpsertSanctionedEntity", iri="http://y/after", domain="sanctions",
+                    payload=_payload(99))
+
+
+def test_commit_every_must_be_positive(postgres_dsn) -> None:
+    log = EventLog(postgres_dsn)
+    with pytest.raises(ValueError):
+        with log.batch(uuid.uuid4(), producer="t", commit_every=0):
+            pass
