@@ -130,14 +130,30 @@ class EventLog:
         """
         if chunk < 1:
             raise ValueError("chunk must be >= 1")
-        if commit_every is not None:
-            if commit_every < 1:
-                raise ValueError("commit_every must be >= 1")
-            with self._batch_lock:
-                yield from self._committing_batch(batch_id, producer, chunk, commit_every)
-            return
+        if commit_every is not None and commit_every < 1:
+            raise ValueError("commit_every must be >= 1")
         with self._batch_lock:
             conn = self.connect()
+            if commit_every is not None:
+                # Plain commits on the connection: psycopg forbids commit()
+                # inside transaction(). On error only the uncommitted tail
+                # is rolled back. Inline rather than `yield from` a helper,
+                # which makes pylint read the batch as a generator at every
+                # `with log.batch(...) as emit` call site.
+                if conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
+                    conn.commit()   # nothing of ours: a read the caller left open
+                batch = EventBatch(conn=conn, batch_id=batch_id, producer=producer,
+                                   chunk=chunk, commit_every=commit_every)
+                try:
+                    yield batch
+                    batch.flush()
+                    conn.commit()
+                except BaseException:
+                    conn.rollback()
+                    raise
+                finally:
+                    batch._close()  # pylint: disable=protected-access
+                return
             with conn.transaction():
                 batch = EventBatch(conn=conn, batch_id=batch_id,
                                    producer=producer, chunk=chunk)
@@ -156,28 +172,6 @@ class EventLog:
                     # transaction, committed by someone else, with this
                     # batch_id on the rows.
                     batch._close()  # pylint: disable=protected-access
-
-
-    def _committing_batch(
-        self, batch_id: uuid.UUID, producer: str, chunk: int, commit_every: int,
-    ) -> Iterator["EventBatch"]:
-        """batch(commit_every=N): plain commits on the connection, since
-        psycopg forbids commit() inside transaction(). On error only the
-        uncommitted tail is rolled back."""
-        conn = self.connect()
-        if conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
-            conn.commit()     # nothing of ours: a read left open by the caller
-        batch = EventBatch(conn=conn, batch_id=batch_id, producer=producer,
-                           chunk=chunk, commit_every=commit_every)
-        try:
-            yield batch
-            batch.flush()
-            conn.commit()
-        except BaseException:
-            conn.rollback()
-            raise
-        finally:
-            batch._close()  # pylint: disable=protected-access
 
 
 class EventBatch:
